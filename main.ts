@@ -1,274 +1,268 @@
-// SlowTide: a patient rotation bot for the four xStocks (NVDAX, QQQX, SPYX, TSLAX)
-// on 1-minute bars, long only, starting from 1,000 USDC of paper money.
+// SlowTide v2 — patient multi-hour rotation over NVDAX / QQQX / SPYX / TSLAX.
 //
-// Why patient: a round trip here costs roughly 30-40 bps (10 bps fee + 5 bps modelled
-// slippage on each side, plus price impact), while a typical 1-minute move in these
-// pools is only a couple of bps. Fast signals churn fees away. SlowTide therefore
-// trades on a 4-hour horizon and only when the move on offer is worth paying for.
+// Economics of this replay drive everything: one round trip costs roughly
+// 30-45 bps (10 bps fee per side + 5 bps modelled slippage per side + pool
+// impact), while a typical 1-minute bar moves only a few bps. Any strategy
+// that trades minute-scale noise pays the toll faster than it can earn.
+// This bot therefore thinks in hours: it ranks the four names by their
+// trailing 4-hour return, holds only names still trending up on that
+// horizon, and otherwise sits in cash. A second, smaller sleeve buys
+// shallow dips under a short EMA inside an intact trend and exits on the
+// bounce. There is deliberately no tight per-position stop — on 1-minute
+// pool prices tight stops mostly sell noise and repurchase it higher; risk
+// is controlled by the hourly positive-trend filter, position sizing, an
+// impact guard that refuses expensive entries, and one portfolio-level
+// brake that liquidates everything if equity slips 7% below its peak.
 //
-// Two entry styles share one position per symbol:
-//
-//   1. Momentum rotation (the core, 30% of equity per name). Every 60 bars the four
-//      symbols are ranked by their trailing 240-bar (4-hour) return. The bot holds
-//      the top three whose 240-bar return is still positive; a held name that falls
-//      out of that set is sold in full, and a name that comes in is bought up to the
-//      30% target. When nothing has a positive 4-hour return the bot sits in cash,
-//      which is what keeps drawdowns small when the whole tape is falling.
-//
-//   2. Dip entries (the satellite, 6% of equity per name). Between rebalances, a
-//      symbol the bot is flat on is bought small when its close falls 0.5% below its
-//      60-bar EMA while its 4-hour return is no worse than -1% (a dip inside a
-//      still-intact tape, not a falling knife). A dip position is sold when the
-//      close recovers back to the EMA, or after 300 bars at the latest. If a dip
-//      name rotates into the momentum top three it is topped up to the core size
-//      and from then on follows the rotation rules.
-//
-// Exits are deliberately unhurried: there is no per-position stop-loss or trailing
-// stop, because on 1-minute pool prices those mostly sell noise and buy it back
-// higher. Risk is bounded instead by the positive-return filter (losers leave at
-// the next hourly rebalance), by position sizing, and by one hard brake: if equity
-// ever falls 8% below its running peak, everything is sold and the bot stays in
-// cash for the rest of the window.
-//
-// Order handling follows the replay's rules: sells decided on a bar fill at the
-// next bar's open and their proceeds never fund buys in the same reply, so when a
-// rebalance sells anything, its buys are sent on the following bar. Every order
-// caps slippage at 200 bps from the latest close. The bot is fully deterministic:
-// no clock, no randomness, no files, no network; the EMAs run in float64 on
-// + - * / alone so the same bars always produce the same orders.
+// Replay mechanics respected here: orders decided on bar k fill at bar
+// k+1's open, and sell proceeds never fund buys in the same reply — so a
+// rebalance that sells sends its buys one bar later. All arithmetic is
+// deterministic float64 (+ - * / only): no clock, no randomness, no
+// network, no files. The same bars always yield the same orders.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-// --- strategy constants -------------------------------------------------------
-const LOOKBACK = 240; // bars of trailing return used to rank symbols (4 hours)
-const REBALANCE_EVERY = 60; // bars between rotation checks (1 hour)
-const HOLD_TOP = 3; // momentum names held at once
-const CORE_BPS = 3000n; // core position target: 30% of equity
-const DIP_BPS = 600n; // dip position size: 6% of equity
-const DIP_EMA_SPAN = 60; // EMA a dip is measured against
-const DIP_DEPTH = 0.005; // buy when close is 0.5% under that EMA
-const DIP_FLOOR = -0.01; // ...but only while the 240-bar return is above -1%
-const DIP_MAX_HOLD = 300; // bars after which a dip position is closed anyway
-const BRAKE_DROP = 0.08; // equity 8% under its peak -> liquidate and halt
-const SLIPPAGE_CAP = 200; // max_slippage_bps on every order
-const BPS_DEN = 10000n;
+// ---- tunables -------------------------------------------------------------
+const TREND_BARS = 240; // 4 hours of 1-minute bars: the ranking horizon
+const CHECK_EVERY = 60; // rotation is reconsidered once per hour
+const MAX_CORE = 3; // at most three trend names held at once
+const CORE_WEIGHT_BPS = 2800n; // 28% of equity per trend name
+const DIP_WEIGHT_BPS = 600n; // 6% of equity per dip name
+const DIP_EMA_SPAN = 50; // EMA a dip is measured against
+const DIP_DEPTH = 0.005; // buy a dip 0.5% under that EMA
+const DIP_TREND_FLOOR = -0.01; // only while the 4h return is above -1%
+const DIP_TIME_STOP = 300; // bars before an unbounced dip is closed anyway
+const MAX_IMPACT_BPS = 30n; // refuse buys whose modelled impact exceeds this
+const BRAKE = 0.07; // equity 7% under its peak -> liquidate and halt
+const SLIP_CAP = 200; // max_slippage_bps on every order
+const TEN_K = 10000n;
+const HISTORY_CAP = 400; // closes kept per symbol (plenty past TREND_BARS)
 
-// --- per-symbol bookkeeping ---------------------------------------------------
-interface Track {
-  closes: (number | null)[]; // latest close (float) as of each batch seq
-  emaWarm: number[]; // closes collected while the dip EMA seeds
-  ema: number | null; // dip EMA value once seeded
-  kind: 'core' | 'dip' | null; // why the current position was opened
-  heldSince: number; // seq where the current position was first seen held
+// ---- state ----------------------------------------------------------------
+interface Series {
+  closes: number[]; // ring of recent closes, oldest first
+  ema: number | null; // dip EMA, null until seeded
+  seedSum: number; // running sum while seeding the EMA
+  seedCount: number;
+  role: 'core' | 'dip' | null; // why the live position exists
+  openedAt: number; // seq when the live position first appeared, -1 if flat
 }
 
-const tracks = new Map<string, Track>();
-let nextRebalance = LOOKBACK;
-let queuedBuys: string[] | null = null; // core buys deferred one bar after sells
-let peakEquity = 0; // running peak of equity, in quote units as float
-let halted = false; // the 8% brake has fired
+const book = new Map<string, Series>();
+let nextCheck = TREND_BARS;
+let pendingBuys: string[] | null = null; // core buys deferred past a sell bar
+let equityPeak = 0;
+let stopped = false;
 
-function trackOf(symbol: string): Track {
-  let t = tracks.get(symbol);
-  if (t === undefined) {
-    t = { closes: [], emaWarm: [], ema: null, kind: null, heldSince: -1 };
-    tracks.set(symbol, t);
+function seriesFor(symbol: string): Series {
+  let s = book.get(symbol);
+  if (s === undefined) {
+    s = { closes: [], ema: null, seedSum: 0, seedCount: 0, role: null, openedAt: -1 };
+    book.set(symbol, s);
   }
-  return t;
+  return s;
 }
 
-/** Advance one symbol's dip EMA by one fresh close. */
-function stepEma(t: Track, close: number): void {
-  if (t.ema !== null) {
-    t.ema += (2 / (DIP_EMA_SPAN + 1)) * (close - t.ema);
+/** Feed one fresh close into the dip EMA (seeded by a simple average). */
+function feedEma(s: Series, close: number): void {
+  if (s.ema !== null) {
+    s.ema += (2 / (DIP_EMA_SPAN + 1)) * (close - s.ema);
     return;
   }
-  t.emaWarm.push(close);
-  if (t.emaWarm.length === DIP_EMA_SPAN) {
-    let sum = 0;
-    for (const x of t.emaWarm) sum += x;
-    t.ema = sum / DIP_EMA_SPAN;
-    t.emaWarm = [];
+  s.seedSum += close;
+  s.seedCount += 1;
+  if (s.seedCount === DIP_EMA_SPAN) {
+    s.ema = s.seedSum / DIP_EMA_SPAN;
+    s.seedSum = 0;
+    s.seedCount = 0;
   }
 }
 
-/** Trailing LOOKBACK-bar return ending at seq, or null without both closes. */
-function trailingReturn(t: Track, seq: number): number | null {
-  if (seq < LOOKBACK) return null;
-  const now = t.closes[seq];
-  const then = t.closes[seq - LOOKBACK];
-  if (now === null || now === undefined || then === null || then === undefined || then === 0) return null;
+/** Trailing TREND_BARS return from the close ring, or null if too short. */
+function trendReturn(s: Series): number | null {
+  const n = s.closes.length;
+  if (n <= TREND_BARS) return null;
+  const then = s.closes[n - 1 - TREND_BARS];
+  const now = s.closes[n - 1];
+  if (then === undefined || now === undefined || then === 0) return null;
   return now / then - 1;
 }
 
-/** Symbols ranked best-first by trailing return; unrankable ones go last. */
-function ranked(state: BarsState, seq: number): { symbol: string; ret: number | null }[] {
-  const rows = state.hello.symbols.map(({ symbol }) => ({ symbol, ret: trailingReturn(trackOf(symbol), seq) }));
-  rows.sort((a, b) => {
-    if (a.ret === null && b.ret === null) return 0;
-    if (a.ret === null) return 1;
-    if (b.ret === null) return -1;
-    return b.ret - a.ret;
-  });
-  return rows;
-}
-
-/** A buy sized to bring the symbol to `targetBps` of equity, or null if pointless. */
-function buyToTarget(state: BarsState, symbol: string, targetBps: bigint, cashLeft: bigint): { order: OrderInput; spend: bigint } | null {
+/** Order that lifts a symbol toward a target weight, or null if not worth it. */
+function buyToward(
+  state: BarsState,
+  symbol: string,
+  targetBps: bigint,
+  cashLeft: bigint,
+): { order: OrderInput; spend: bigint } | null {
   const held = state.positions.get(symbol);
   const heldValue = held === undefined ? 0n : state.value(symbol, held.qty);
-  const target = (state.equity * targetBps) / BPS_DEN;
+  const target = (state.equity * targetBps) / TEN_K;
   let spend = target - heldValue;
   if (spend <= 0n) return null;
   const room = state.weightRoom(symbol);
   if (spend > room) spend = room;
   if (spend > cashLeft) spend = cashLeft;
   if (spend < BigInt(state.hello.fees.min_notional_quote_units)) return null;
-  return { order: { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: SLIPPAGE_CAP }, spend };
+  const impact = state.impactBps(symbol, spend);
+  if (impact !== null && impact > MAX_IMPACT_BPS) return null;
+  return {
+    order: { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: SLIP_CAP },
+    spend,
+  };
+}
+
+function sellAll(state: BarsState, symbol: string): OrderInput | null {
+  const held = state.positions.get(symbol);
+  if (held === undefined || held.qty === 0n) return null;
+  return { side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_CAP };
 }
 
 await runBars({
   onHello(state) {
-    peakEquity = Number(state.equity);
-    nextRebalance = Math.max(LOOKBACK, state.warmupBars);
+    equityPeak = Number(state.equity);
+    nextCheck = Math.max(TREND_BARS, state.warmupBars);
   },
 
   onBatch(state, batch) {
     const seq = batch.seq;
 
-    // Fold this batch into the indicators: fresh bars step the EMAs, and every
-    // symbol records its latest close for the trailing-return ranking.
+    // Ingest bars: fresh closes advance EMAs and the close rings.
     const fresh = new Set<string>();
     for (const bar of batch.bars) {
       fresh.add(bar.symbol);
-      stepEma(trackOf(bar.symbol), Number(bar.c));
+      const s = seriesFor(bar.symbol);
+      const close = Number(bar.c);
+      feedEma(s, close);
+      s.closes.push(close);
+      if (s.closes.length > HISTORY_CAP) s.closes.shift();
     }
+    // Reconcile position bookkeeping with the account view.
     for (const { symbol } of state.hello.symbols) {
-      const t = trackOf(symbol);
-      const c = state.close(symbol);
-      t.closes[seq] = c === null ? null : Number(c);
-      // Keep the position bookkeeping honest against what the account shows:
-      // a flat symbol has no kind, and heldSince marks when a position appeared.
+      const s = seriesFor(symbol);
       const held = state.positions.get(symbol);
       if (held === undefined || held.qty === 0n) {
-        t.kind = null;
-        t.heldSince = -1;
-      } else if (t.heldSince < 0) {
-        t.heldSince = seq;
+        s.role = null;
+        s.openedAt = -1;
+      } else if (s.openedAt < 0) {
+        s.openedAt = seq;
       }
     }
 
     const equityNow = Number(state.equity);
-    if (equityNow > peakEquity) peakEquity = equityNow;
+    if (equityNow > equityPeak) equityPeak = equityNow;
     if (state.warmingUp) return [];
 
     const orders: OrderInput[] = [];
-    const maxOrders = state.hello.caps.max_orders_per_bar;
+    const cap = state.hello.caps.max_orders_per_bar;
 
-    // Hard brake: 8% under the equity peak means the tape has turned hostile;
-    // sell everything and never buy again this window.
-    if (!halted && peakEquity > 0 && equityNow <= peakEquity * (1 - BRAKE_DROP)) {
-      halted = true;
+    // Portfolio brake: a 7% slide from the peak ends the day in cash.
+    if (!stopped && equityPeak > 0 && equityNow <= equityPeak * (1 - BRAKE)) {
+      stopped = true;
     }
-    if (halted) {
-      for (const [symbol, p] of state.positions) {
-        if (orders.length >= maxOrders) break;
-        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SLIPPAGE_CAP });
+    if (stopped) {
+      for (const { symbol } of state.hello.symbols) {
+        if (orders.length >= cap) break;
+        const o = sellAll(state, symbol);
+        if (o !== null) orders.push(o);
       }
       return orders;
     }
 
-    // Dip exits: the bounce back to the EMA, or the 300-bar time limit.
+    // Dip exits first: bounced back to the EMA, or out of time.
     for (const { symbol } of state.hello.symbols) {
-      const t = trackOf(symbol);
-      const held = state.positions.get(symbol);
-      if (held === undefined || held.qty === 0n || t.kind !== 'dip' || !fresh.has(symbol)) continue;
-      const close = t.closes[seq];
-      if (close === null || close === undefined) continue;
-      const bounced = t.ema !== null && close >= t.ema;
-      const stale = t.heldSince >= 0 && seq - t.heldSince >= DIP_MAX_HOLD;
-      if (bounced || stale) {
-        orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIPPAGE_CAP });
+      const s = seriesFor(symbol);
+      if (s.role !== 'dip' || !fresh.has(symbol)) continue;
+      const close = s.closes[s.closes.length - 1];
+      if (close === undefined) continue;
+      const bounced = s.ema !== null && close >= s.ema;
+      const expired = s.openedAt >= 0 && seq - s.openedAt >= DIP_TIME_STOP;
+      if (bounced || expired) {
+        const o = sellAll(state, symbol);
+        if (o !== null) orders.push(o);
       }
     }
     if (orders.length > 0) return orders;
 
-    // Core buys deferred from a rebalance that sold first (proceeds land now).
-    if (queuedBuys !== null) {
+    // Core buys deferred from a sell-first rebalance (proceeds have landed).
+    if (pendingBuys !== null) {
       let cashLeft = state.cash;
-      for (const symbol of queuedBuys) {
-        if (orders.length >= maxOrders) break;
-        const sized = buyToTarget(state, symbol, CORE_BPS, cashLeft);
+      for (const symbol of pendingBuys) {
+        if (orders.length >= cap) break;
+        const sized = buyToward(state, symbol, CORE_WEIGHT_BPS, cashLeft);
         if (sized !== null) {
           orders.push(sized.order);
           cashLeft -= sized.spend;
-          trackOf(symbol).kind = 'core';
+          seriesFor(symbol).role = 'core';
         }
       }
-      queuedBuys = null;
+      pendingBuys = null;
       return orders;
     }
 
-    // Hourly rotation check.
-    if (seq >= nextRebalance) {
-      nextRebalance = seq + REBALANCE_EVERY;
-      const rows = ranked(state, seq);
-      const want = new Set<string>();
-      for (const row of rows) {
-        if (want.size >= HOLD_TOP) break;
-        if (row.ret !== null && row.ret > 0) want.add(row.symbol);
+    // Hourly trend rotation.
+    if (seq >= nextCheck) {
+      nextCheck = seq + CHECK_EVERY;
+      const scored = state.hello.symbols
+        .map(({ symbol }) => ({ symbol, ret: trendReturn(seriesFor(symbol)) }))
+        .sort((a, b) => {
+          if (a.ret === null && b.ret === null) return 0;
+          if (a.ret === null) return 1;
+          if (b.ret === null) return -1;
+          return b.ret - a.ret;
+        });
+      const wanted = new Set<string>();
+      for (const row of scored) {
+        if (wanted.size >= MAX_CORE) break;
+        if (row.ret !== null && row.ret > 0) wanted.add(row.symbol);
       }
-      // Core names that rotated out are sold in full. Dip names are left to
-      // their own exit rule; they are small and short-lived by design.
       for (const { symbol } of state.hello.symbols) {
-        const t = trackOf(symbol);
-        const held = state.positions.get(symbol);
-        if (held !== undefined && held.qty > 0n && t.kind === 'core' && !want.has(symbol)) {
-          orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIPPAGE_CAP });
+        const s = seriesFor(symbol);
+        if (s.role === 'core' && !wanted.has(symbol)) {
+          const o = sellAll(state, symbol);
+          if (o !== null) orders.push(o);
         }
       }
-      const incoming = [...want].filter((symbol) => {
+      const incoming = [...wanted].filter((symbol) => {
         const held = state.positions.get(symbol);
         const heldValue = held === undefined ? 0n : state.value(symbol, held.qty);
-        return heldValue * BPS_DEN < state.equity * CORE_BPS * 4n / 5n; // below 80% of target
+        return heldValue * TEN_K < (state.equity * CORE_WEIGHT_BPS * 4n) / 5n;
       });
       if (orders.length > 0) {
-        queuedBuys = incoming;
+        pendingBuys = incoming;
         return orders;
       }
       let cashLeft = state.cash;
       for (const symbol of incoming) {
-        if (orders.length >= maxOrders) break;
-        const sized = buyToTarget(state, symbol, CORE_BPS, cashLeft);
+        if (orders.length >= cap) break;
+        const sized = buyToward(state, symbol, CORE_WEIGHT_BPS, cashLeft);
         if (sized !== null) {
           orders.push(sized.order);
           cashLeft -= sized.spend;
-          trackOf(symbol).kind = 'core';
+          seriesFor(symbol).role = 'core';
         }
       }
       if (orders.length > 0) return orders;
     }
 
-    // Dip entries on symbols we are flat on, once enough history exists.
-    if (seq >= LOOKBACK) {
-      let cashLeft = state.cash;
-      for (const { symbol } of state.hello.symbols) {
-        if (orders.length >= maxOrders) break;
-        const t = trackOf(symbol);
-        const held = state.positions.get(symbol);
-        if (held !== undefined && held.qty > 0n) continue;
-        if (!fresh.has(symbol) || t.ema === null) continue;
-        const close = t.closes[seq];
-        if (close === null || close === undefined) continue;
-        const ret = trailingReturn(t, seq);
-        if (ret === null || ret <= DIP_FLOOR) continue;
-        if (close >= t.ema * (1 - DIP_DEPTH)) continue;
-        const sized = buyToTarget(state, symbol, DIP_BPS, cashLeft);
-        if (sized !== null) {
-          orders.push(sized.order);
-          cashLeft -= sized.spend;
-          t.kind = 'dip';
-        }
+    // Dip entries: flat names only, dip inside a still-intact 4h trend.
+    let cashLeft = state.cash;
+    for (const { symbol } of state.hello.symbols) {
+      if (orders.length >= cap) break;
+      const s = seriesFor(symbol);
+      const held = state.positions.get(symbol);
+      if (held !== undefined && held.qty > 0n) continue;
+      if (!fresh.has(symbol) || s.ema === null) continue;
+      const close = s.closes[s.closes.length - 1];
+      if (close === undefined) continue;
+      const ret = trendReturn(s);
+      if (ret === null || ret <= DIP_TREND_FLOOR) continue;
+      if (close >= s.ema * (1 - DIP_DEPTH)) continue;
+      const sized = buyToward(state, symbol, DIP_WEIGHT_BPS, cashLeft);
+      if (sized !== null) {
+        orders.push(sized.order);
+        cashLeft -= sized.spend;
+        s.role = 'dip';
       }
     }
 
